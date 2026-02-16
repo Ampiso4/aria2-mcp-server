@@ -5,62 +5,44 @@ import (
 	"fmt"
 
 	"github.com/ampisoa/alaivo-mcp-server/internal/aria2"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Compile-time check that Server implements required interfaces
 var _ *aria2.Client = nil
 var _ *aria2.Manager = nil
 
-
-// ToolInput represents input parameters for tools
-type ToolInput map[string]interface{}
-
-// ToolOutput represents output from tools
-type ToolOutput struct {
-	Content []ContentItem `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
-}
-
-// ContentItem represents a content item in tool output
-type ContentItem struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
 // handleEnsureAria2Ready ensures aria2 is running
-func (s *Server) handleEnsureAria2Ready(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+func (s *Server) handleEnsureAria2Ready(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, any, error) {
 	err := s.aria2Manager.EnsureStarted()
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to start aria2: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to start aria2: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	version, _ := s.aria2Client.GetVersion()
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: fmt.Sprintf("aria2 is ready (version %s)", version.Version),
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: fmt.Sprintf("aria2 is ready (version %s)", version.Version)},
+		},
+	}, nil, nil
 }
 
 // handleGetAria2Status returns aria2 daemon status
-func (s *Server) handleGetAria2Status(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+func (s *Server) handleGetAria2Status(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, any, error) {
 	running, err := s.aria2Manager.IsRunning()
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Error checking status: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Error checking status: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	statusText := "not running"
@@ -68,111 +50,120 @@ func (s *Server) handleGetAria2Status(ctx context.Context, input ToolInput) (*To
 		statusText = "running"
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: fmt.Sprintf("aria2 status: %s", statusText),
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: fmt.Sprintf("aria2 status: %s", statusText)},
+		},
+	}, nil, nil
+}
+
+// downloadFileArgs holds the arguments for download_file
+type downloadFileArgs struct {
+	URL        string `json:"url"`
+	Dir        string `json:"dir,omitempty"`
+	Out        string `json:"out,omitempty"`
+	Header     string `json:"header,omitempty"`
+	HTTPUser   string `json:"http_user,omitempty"`
+	HTTPPasswd string `json:"http_passwd,omitempty"`
+	Referer    string `json:"referer,omitempty"`
+	UserAgent  string `json:"user_agent,omitempty"`
 }
 
 // handleDownloadFile starts a new download
-func (s *Server) handleDownloadFile(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+func (s *Server) handleDownloadFile(ctx context.Context, req *mcpsdk.CallToolRequest, args downloadFileArgs) (*mcpsdk.CallToolResult, any, error) {
 	// Ensure aria2 is running
 	if err := s.aria2Manager.EnsureStarted(); err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to start aria2: %v", err),
-			}},
-		}, nil
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to start aria2: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
 	}
 
-	// Extract URL
-	url, ok := input["url"].(string)
-	if !ok {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: "Error: 'url' parameter is required",
-			}},
+	// Validate URL
+	if args.URL == "" {
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: "Error: 'url' parameter is required"},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	// Build options
 	options := make(map[string]interface{})
 
-	if dir, ok := input["dir"].(string); ok {
-		options["dir"] = dir
+	if args.Dir != "" {
+		options["dir"] = args.Dir
 	}
 
-	if out, ok := input["out"].(string); ok {
-		options["out"] = out
+	if args.Out != "" {
+		options["out"] = args.Out
 	}
 
-	if header, ok := input["header"].(string); ok {
-		options["header"] = []string{header}
+	if args.Header != "" {
+		options["header"] = []string{args.Header}
 	}
 
-	if httpUser, ok := input["http_user"].(string); ok {
-		options["http-user"] = httpUser
+	if args.HTTPUser != "" {
+		options["http-user"] = args.HTTPUser
 	}
 
-	if httpPasswd, ok := input["http_passwd"].(string); ok {
-		options["http-passwd"] = httpPasswd
+	if args.HTTPPasswd != "" {
+		options["http-passwd"] = args.HTTPPasswd
 	}
 
-	if referer, ok := input["referer"].(string); ok {
-		options["referer"] = referer
+	if args.Referer != "" {
+		options["referer"] = args.Referer
 	}
 
-	if userAgent, ok := input["user_agent"].(string); ok {
-		options["user-agent"] = userAgent
+	if args.UserAgent != "" {
+		options["user-agent"] = args.UserAgent
 	}
 
 	// Start download
-	gid, err := s.aria2Client.AddUri(url, options)
+	gid, err := s.aria2Client.AddUri(args.URL, options)
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to start download: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to start download: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: fmt.Sprintf("Download started (GID: %s)", gid),
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: fmt.Sprintf("Download started (GID: %s)", gid)},
+		},
+	}, nil, nil
+}
+
+// gidArgs holds the arguments for tools that need a GID
+type gidArgs struct {
+	GID string `json:"gid"`
 }
 
 // handleCheckDownloadStatus checks download status
-func (s *Server) handleCheckDownloadStatus(ctx context.Context, input ToolInput) (*ToolOutput, error) {
-	gid, ok := input["gid"].(string)
-	if !ok {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: "Error: 'gid' parameter is required",
-			}},
+func (s *Server) handleCheckDownloadStatus(ctx context.Context, req *mcpsdk.CallToolRequest, args gidArgs) (*mcpsdk.CallToolResult, any, error) {
+	if args.GID == "" {
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: "Error: 'gid' parameter is required"},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	status, err := s.aria2Client.GetStatus(gid)
+	status, err := s.aria2Client.GetStatus(args.GID)
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to get status: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to get status: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	// Format status
@@ -192,98 +183,87 @@ func (s *Server) handleCheckDownloadStatus(ctx context.Context, input ToolInput)
 		statusText += "\n\n❌ Access forbidden (403)\n\nYour credentials may be expired or insufficient. Check Authorization header and cookies."
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: statusText,
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: statusText},
+		},
+	}, nil, nil
 }
 
 // handlePauseDownload pauses a download
-func (s *Server) handlePauseDownload(ctx context.Context, input ToolInput) (*ToolOutput, error) {
-	gid, ok := input["gid"].(string)
-	if !ok {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: "Error: 'gid' parameter is required",
-			}},
+func (s *Server) handlePauseDownload(ctx context.Context, req *mcpsdk.CallToolRequest, args gidArgs) (*mcpsdk.CallToolResult, any, error) {
+	if args.GID == "" {
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: "Error: 'gid' parameter is required"},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	gid, err := s.aria2Client.Pause(gid)
+	gid, err := s.aria2Client.Pause(args.GID)
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to pause download: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to pause download: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: fmt.Sprintf("Download paused (GID: %s)", gid),
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: fmt.Sprintf("Download paused (GID: %s)", gid)},
+		},
+	}, nil, nil
 }
 
 // handleResumeDownload resumes a paused download
-func (s *Server) handleResumeDownload(ctx context.Context, input ToolInput) (*ToolOutput, error) {
-	gid, ok := input["gid"].(string)
-	if !ok {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: "Error: 'gid' parameter is required",
-			}},
+func (s *Server) handleResumeDownload(ctx context.Context, req *mcpsdk.CallToolRequest, args gidArgs) (*mcpsdk.CallToolResult, any, error) {
+	if args.GID == "" {
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: "Error: 'gid' parameter is required"},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	gid, err := s.aria2Client.Unpause(gid)
+	gid, err := s.aria2Client.Unpause(args.GID)
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to resume download: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to resume download: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: fmt.Sprintf("Download resumed (GID: %s)", gid),
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: fmt.Sprintf("Download resumed (GID: %s)", gid)},
+		},
+	}, nil, nil
 }
 
 // handleListActiveDownloads lists active downloads
-func (s *Server) handleListActiveDownloads(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+func (s *Server) handleListActiveDownloads(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, any, error) {
 	downloads, err := s.aria2Client.TellActive()
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to list downloads: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to list downloads: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	if len(downloads) == 0 {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: "No active downloads",
-			}},
-		}, nil
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: "No active downloads"},
+			},
+		}, nil, nil
 	}
 
 	text := "Active downloads:\n\n"
@@ -292,57 +272,51 @@ func (s *Server) handleListActiveDownloads(ctx context.Context, input ToolInput)
 			dl.GID, dl.Status, dl.CompletedLength, dl.TotalLength)
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: text,
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: text},
+		},
+	}, nil, nil
 }
 
 // handleRemoveDownload removes a download
-func (s *Server) handleRemoveDownload(ctx context.Context, input ToolInput) (*ToolOutput, error) {
-	gid, ok := input["gid"].(string)
-	if !ok {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: "Error: 'gid' parameter is required",
-			}},
+func (s *Server) handleRemoveDownload(ctx context.Context, req *mcpsdk.CallToolRequest, args gidArgs) (*mcpsdk.CallToolResult, any, error) {
+	if args.GID == "" {
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: "Error: 'gid' parameter is required"},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	gid, err := s.aria2Client.Remove(gid)
+	gid, err := s.aria2Client.Remove(args.GID)
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to remove download: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to remove download: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: fmt.Sprintf("Download removed (GID: %s)", gid),
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: fmt.Sprintf("Download removed (GID: %s)", gid)},
+		},
+	}, nil, nil
 }
 
 // handleGetGlobalStatus returns global statistics
-func (s *Server) handleGetGlobalStatus(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+func (s *Server) handleGetGlobalStatus(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, any, error) {
 	stat, err := s.aria2Client.GetGlobalStat()
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to get global status: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to get global status: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	text := fmt.Sprintf(
@@ -354,34 +328,31 @@ func (s *Server) handleGetGlobalStatus(ctx context.Context, input ToolInput) (*T
 		stat.UploadSpeed,
 	)
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: text,
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: text},
+		},
+	}, nil, nil
 }
 
 // handleGetAria2Version returns aria2 version
-func (s *Server) handleGetAria2Version(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+func (s *Server) handleGetAria2Version(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, any, error) {
 	version, err := s.aria2Client.GetVersion()
 	if err != nil {
-		return &ToolOutput{
-			Content: []ContentItem{{
-				Type: "text",
-				Text: fmt.Sprintf("Failed to get version: %v", err),
-			}},
+		return &mcpsdk.CallToolResult{
+			Content: []mcpsdk.Content{
+				&mcpsdk.TextContent{Text: fmt.Sprintf("Failed to get version: %v", err)},
+			},
 			IsError: true,
-		}, nil
+		}, nil, nil
 	}
 
 	text := fmt.Sprintf("aria2 version: %s\nEnabled features: %v",
 		version.Version, version.EnabledFeatures)
 
-	return &ToolOutput{
-		Content: []ContentItem{{
-			Type: "text",
-			Text: text,
-		}},
-	}, nil
+	return &mcpsdk.CallToolResult{
+		Content: []mcpsdk.Content{
+			&mcpsdk.TextContent{Text: text},
+		},
+	}, nil, nil
 }
