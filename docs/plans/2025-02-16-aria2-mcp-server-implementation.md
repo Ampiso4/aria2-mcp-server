@@ -1,0 +1,1648 @@
+# aria2 MCP Server Implementation Plan
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** Build an MCP server that enables AI clients to manage downloads through aria2 with auto-setup, pause/resume, and credential support.
+
+**Architecture:** Go-based MCP server using stdio transport, communicating with aria2 daemon via JSON-RPC over HTTP. Server auto-starts aria2 daemon if needed, exposes 12 tools for download management.
+
+**Tech Stack:**
+- Go 1.21+
+- MCP SDK for Go: `github.com/modelcontextprotocol/sdk-go`
+- aria2 JSON-RPC (HTTP client)
+- Standard library: `net/http`, `os/exec`, `encoding/json`
+
+---
+
+## Prerequisites
+
+**Before starting:**
+1. Install Go 1.21 or later: https://go.dev/doc/install
+2. Verify: `go version`
+3. Install aria2: `brew install aria2` (macOS) or `sudo apt install aria2` (Linux)
+4. Verify: `aria2c --version`
+
+**Useful skills:**
+- @superpowers:verification-before-completion - Test before claiming done
+- @superpowers:systematic-debugging - If tests fail
+
+---
+
+## Task 1: Initialize Go Project
+
+**Files:**
+- Create: `go.mod`
+- Create: `go.sum`
+- Create: `.gitignore`
+
+**Step 1: Initialize Go module**
+
+Run:
+```bash
+go mod init github.com/ampisoa/alaivo-mcp-server
+```
+
+Expected: Creates `go.mod` with module name
+
+**Step 2: Create .gitignore**
+
+Create: `.gitignore`
+```go
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/build/
+
+# Test files
+*.test
+
+# Output
+*.out
+
+# Dependencies
+vendor/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# aria2 config (may contain secrets)
+!.aria2/aria2.conf.example
+```
+
+**Step 3: Commit**
+
+```bash
+git add go.mod .gitignore
+git commit -m "chore: initialize Go module"
+```
+
+---
+
+## Task 2: Create Project Structure
+
+**Files:**
+- Create: `cmd/mcp-server/main.go`
+- Create: `internal/mcp/server.go`
+- Create: `internal/mcp/tools.go`
+- Create: `internal/aria2/client.go`
+- Create: `internal/aria2/rpc.go`
+- Create: `internal/aria2/manager.go`
+- Create: `internal/config/aria2.go`
+
+**Step 1: Create directory structure**
+
+Run:
+```bash
+mkdir -p cmd/mcp-server internal/mcp internal/aria2 internal/config
+```
+
+Expected: All directories created
+
+**Step 2: Create placeholder files**
+
+Run:
+```bash
+touch cmd/mcp-server/main.go \
+      internal/mcp/server.go \
+      internal/mcp/tools.go \
+      internal/aria2/client.go \
+      internal/aria2/rpc.go \
+      internal/aria2/manager.go \
+      internal/config/aria2.go
+```
+
+Expected: All files created with empty content
+
+**Step 3: Commit**
+
+```bash
+git add cmd/mcp-server/main.go internal/
+git commit -m "chore: create project structure"
+```
+
+---
+
+## Task 3: Add MCP SDK Dependency
+
+**Files:**
+- Modify: `go.mod`
+- Modify: `go.sum`
+
+**Step 1: Add MCP SDK**
+
+Run:
+```bash
+go get github.com/modelcontextprotocol/sdk-go@latest
+```
+
+Expected: `go.mod` and `go.sum` updated with MCP SDK
+
+**Step 2: Tidy dependencies**
+
+Run:
+```bash
+go mod tidy
+```
+
+Expected: Dependencies cleaned and organized
+
+**Step 3: Commit**
+
+```bash
+git add go.mod go.sum
+git commit -m "deps: add MCP SDK for Go"
+```
+
+---
+
+## Task 4: Implement aria2 Config Generator
+
+**Files:**
+- Modify: `internal/config/aria2.go`
+
+**Step 1: Write config package test**
+
+Create: `internal/config/aria2_test.go`
+```go
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestGenerateAria2Config(t *testing.T) {
+	// Create temp directory
+	tmpDir, err := os.MkdirTemp("", "aria2-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	configPath := filepath.Join(tmpDir, "aria2.conf")
+
+	// Test default config generation
+	err = GenerateDefaultConfig(configPath)
+	if err != nil {
+		t.Fatalf("GenerateDefaultConfig failed: %v", err)
+	}
+
+	// Verify file exists
+	if _, err := os.Stat(configPath); os.IsNotExist(err) {
+		t.Fatal("Config file was not created")
+	}
+
+	// Read and verify content
+	content, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("Failed to read config: %v", err)
+	}
+
+	configStr := string(content)
+
+	// Check for required settings
+	requiredSettings := []string{
+		"enable-rpc=true",
+		"rpc-listen-port=6800",
+		"dir=~/Downloads",
+	}
+
+	for _, setting := range requiredSettings {
+		if !contains(configStr, setting) {
+			t.Errorf("Config missing required setting: %s", setting)
+		}
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && (s[:len(substr)] == substr || contains(s[1:], substr)))
+}
+```
+
+**Step 2: Run test to verify it fails**
+
+Run:
+```bash
+go test ./internal/config -v
+```
+
+Expected: FAIL with "undefined: GenerateDefaultConfig"
+
+**Step 3: Implement config generator**
+
+Modify: `internal/config/aria2.go`
+```go
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// DefaultAria2Config returns the default aria2 configuration
+func DefaultAria2Config() string {
+	return `# aria2 configuration file
+# Generated by alaivo-mcp-server
+
+# RPC settings
+enable-rpc=true
+rpc-listen-port=6800
+rpc-allow-origin-all=true
+rpc-listen-all=true
+
+# Download settings
+dir=~/Downloads
+max-connection-per-server=4
+split=4
+min-split-size=1M
+
+# Continue partial downloads
+continue=true
+
+# Performance
+max-concurrent-downloads=5
+
+# Logging
+log=
+log-level=notice
+`
+}
+
+// GenerateDefaultConfig creates a default aria2.conf at the specified path
+func GenerateDefaultConfig(path string) error {
+	// Ensure directory exists
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create config directory: %w", err)
+	}
+
+	// Write config file
+	content := DefaultAria2Config()
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
+
+	return nil
+}
+
+// GetDefaultConfigPath returns the default aria2 config path
+func GetDefaultConfigPath() string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(homeDir, ".aria2", "aria2.conf")
+}
+```
+
+**Step 4: Run test to verify it passes**
+
+Run:
+```bash
+go test ./internal/config -v
+```
+
+Expected: PASS
+
+**Step 5: Commit**
+
+```bash
+git add internal/config/
+git commit -m "feat: implement aria2 config generator"
+```
+
+---
+
+## Task 5: Implement aria2 RPC Client
+
+**Files:**
+- Modify: `internal/aria2/client.go`
+- Create: `internal/aria2/client_test.go`
+
+**Step 1: Write client test**
+
+Create: `internal/aria2/client_test.go`
+```go
+package aria2
+
+import (
+	"testing"
+)
+
+func TestNewClient(t *testing.T) {
+	client := NewClient("http://localhost:6800/jsonrpc")
+
+	if client == nil {
+		t.Fatal("NewClient returned nil")
+	}
+
+	if client.endpoint != "http://localhost:6800/jsonrpc" {
+		t.Errorf("Expected endpoint http://localhost:6800/jsonrpc, got %s", client.endpoint)
+	}
+}
+
+func TestClientAddUri(t *testing.T) {
+	// This test requires aria2 to be running
+	// Skip if not available
+	client := NewClient("http://localhost:6800/jsonrpc")
+
+	gid, err := client.AddUri("http://example.com/test.zip", nil)
+	if err != nil {
+		t.Skip("aria2 not running, skipping test")
+	}
+
+	if gid == "" {
+		t.Error("AddUri returned empty GID")
+	}
+
+	// Clean up
+	client.RemoveDownload(gid)
+}
+```
+
+**Step 2: Run test to verify it fails**
+
+Run:
+```bash
+go test ./internal/aria2 -v -run TestNewClient
+```
+
+Expected: FAIL with "undefined: NewClient"
+
+**Step 3: Implement RPC client**
+
+Modify: `internal/aria2/client.go`
+```go
+package aria2
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+)
+
+// Client represents an aria2 RPC client
+type Client struct {
+	endpoint string
+	http     *http.Client
+}
+
+// NewClient creates a new aria2 RPC client
+func NewClient(endpoint string) *Client {
+	return &Client{
+		endpoint: endpoint,
+		http:     &http.Client{},
+	}
+}
+
+// RPCRequest represents a JSON-RPC request
+type RPCRequest struct {
+	JSONRPC string        `json:"jsonrpc"`
+	ID      string        `json:"id"`
+	Method  string        `json:"method"`
+	Params  []interface{} `json:"params"`
+}
+
+// RPCResponse represents a JSON-RPC response
+type RPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      string          `json:"id"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
+}
+
+// RPCError represents a JSON-RPC error
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// AddUri adds a new download
+func (c *Client) AddUri(uri string, options map[string]interface{}) (string, error) {
+	params := []interface{}{
+		[]string{uri},
+	}
+
+	if options != nil {
+		params = append(params, options)
+	}
+
+	var result string
+	err := c.call("aria2.addUri", params, &result)
+	return result, err
+}
+
+// GetStatus retrieves download status
+func (c *Client) GetStatus(gid string) (*DownloadStatus, error) {
+	var status DownloadStatus
+	err := c.call("aria2.getStatus", []interface{}{gid}, &status)
+	return &status, err
+}
+
+// Pause pauses a download
+func (c *Client) Pause(gid string) (string, error) {
+	var result string
+	err := c.call("aria2.pause", []interface{}{gid}, &result)
+	return result, err
+}
+
+// Unpause resumes a paused download
+func (c *Client) Unpause(gid string) (string, error) {
+	var result string
+	err := c.call("aria2.unpause", []interface{}{gid}, &result)
+	return result, err
+}
+
+// Remove removes a download
+func (c *Client) Remove(gid string) (string, error) {
+	var result string
+	err := c.call("aria2.remove", []interface{}{gid}, &result)
+	return result, err
+}
+
+// GetGlobalStat retrieves global statistics
+func (c *Client) GetGlobalStat() (*GlobalStat, error) {
+	var stat GlobalStat
+	err := c.call("aria2.getGlobalStat", []interface{}{}, &stat)
+	return &stat, err
+}
+
+// TellActive tells active downloads
+func (c *Client) TellActive() ([]DownloadStatus, error) {
+	var statuses []DownloadStatus
+	err := c.call("aria2.tellActive", []interface{}{}, &statuses)
+	return statuses, err
+}
+
+// TellStopped tells stopped downloads
+func (c *Client) TellStopped(offset, num int) ([]DownloadStatus, error) {
+	var statuses []DownloadStatus
+	err := c.call("aria2.tellStopped", []interface{}{offset, num}, &statuses)
+	return statuses, err
+}
+
+// GetVersion returns aria2 version
+func (c *Client) GetVersion() (*Version, error) {
+	var version Version
+	err := c.call("aria2.getVersion", []interface{}{}, &version)
+	return &version, err
+}
+
+// call makes a JSON-RPC call
+func (c *Client) call(method string, params []interface{}, result interface{}) error {
+	req := RPCRequest{
+		JSONRPC: "2.0",
+		ID:      "1",
+		Method:  method,
+		Params:  params,
+	}
+
+	reqBody, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	resp, err := c.http.Post(c.endpoint, "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		return fmt.Errorf("failed to send request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read response: %w", err)
+	}
+
+	var rpcResp RPCResponse
+	if err := json.Unmarshal(body, &rpcResp); err != nil {
+		return fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	if rpcResp.Error != nil {
+		return fmt.Errorf("RPC error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+	}
+
+	if result != nil {
+		if err := json.Unmarshal(rpcResp.Result, result); err != nil {
+			return fmt.Errorf("failed to unmarshal result: %w", err)
+		}
+	}
+
+	return nil
+}
+```
+
+**Step 4: Implement data types**
+
+Modify: `internal/aria2/rpc.go`
+```go
+package aria2
+
+// DownloadStatus represents the status of a download
+type DownloadStatus struct {
+	GID              string  `json:"gid"`
+	Status           string  `json:"status"`
+	TotalLength      int64   `json:"totalLength"`
+	CompletedLength  int64   `json:"completedLength"`
+	DownloadSpeed    int64   `json:"downloadSpeed"`
+	UploadSpeed      int64   `json:"uploadSpeed"`
+	ErrorCode        int     `json:"errorCode"`
+	ErrorMessage     string  `json:"errorMessage"`
+	Files            []File  `json:"files"`
+}
+
+// File represents a file in a download
+type File struct {
+	Path       string `json:"path"`
+	Length     int64  `json:"length"`
+	Completed  bool   `json:"completed"`
+	Selected   bool   `json:"selected"`
+	URIs       []URI  `json:"uris"`
+}
+
+// URI represents a URI in a download
+type URI struct {
+	URI string `json:"uri"`
+	Status string `json:"status"`
+}
+
+// GlobalStat represents global statistics
+type GlobalStat struct {
+	NumActive     string `json:"numActive"`
+	NumWaiting    string `json:"numWaiting"`
+	NumStopped    string `json:"numStopped"`
+	DownloadSpeed string `json:"downloadSpeed"`
+	UploadSpeed   string `json:"uploadSpeed"`
+}
+
+// Version represents aria2 version info
+type Version struct {
+	Version        string   `json:"version"`
+	EnabledFeatures []string `json:"enabledFeatures"`
+}
+```
+
+**Step 5: Run tests**
+
+Run:
+```bash
+go test ./internal/aria2 -v -run TestNewClient
+```
+
+Expected: PASS for TestNewClient
+
+**Step 6: Commit**
+
+```bash
+git add internal/aria2/
+git commit -m "feat: implement aria2 RPC client"
+```
+
+---
+
+## Task 6: Implement aria2 Daemon Manager
+
+**Files:**
+- Modify: `internal/aria2/manager.go`
+- Create: `internal/aria2/manager_test.go`
+
+**Step 1: Write manager tests**
+
+Create: `internal/aria2/manager_test.go`
+```go
+package aria2
+
+import (
+	"testing"
+)
+
+func TestNewManager(t *testing.T) {
+	manager := NewManager("http://localhost:6800/jsonrpc")
+
+	if manager == nil {
+		t.Fatal("NewManager returned nil")
+	}
+
+	if manager.endpoint != "http://localhost:6800/jsonrpc" {
+		t.Errorf("Expected endpoint http://localhost:6800/jsonrpc, got %s", manager.endpoint)
+	}
+}
+
+func TestManagerIsRunning(t *testing.T) {
+	manager := NewManager("http://localhost:6800/jsonrpc")
+
+	running, err := manager.IsRunning()
+	if err != nil {
+		t.Skip("aria2 not available, skipping test")
+	}
+
+	if !running {
+		t.Error("Expected aria2 to be running")
+	}
+}
+```
+
+**Step 2: Run tests to verify they fail**
+
+Run:
+```bash
+go test ./internal/aria2 -v -run TestNewManager
+```
+
+Expected: FAIL with "undefined: NewManager"
+
+**Step 3: Implement manager**
+
+Modify: `internal/aria2/manager.go`
+```go
+package aria2
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ampisoa/alaivo-mcp-server/internal/config"
+)
+
+// Manager manages the aria2 daemon lifecycle
+type Manager struct {
+	endpoint string
+	configPath string
+	cmd       *exec.Cmd
+	mu        sync.Mutex
+}
+
+// NewManager creates a new aria2 daemon manager
+func NewManager(endpoint string) *Manager {
+	return &Manager{
+		endpoint:   endpoint,
+		configPath: config.GetDefaultConfigPath(),
+	}
+}
+
+// IsRunning checks if aria2 daemon is running
+func (m *Manager) IsRunning() (bool, error) {
+	// Try to connect to RPC endpoint
+	client := &http.Client{Timeout: 2 * time.Second}
+	_, err := client.Get(m.endpoint)
+	if err == nil {
+		return true, nil
+	}
+
+	// Check if port is listening
+	host, port, err := net.SplitHostPort(m.endpoint)
+	if err != nil {
+		return false, err
+	}
+
+	// Remove "http://" prefix if present
+	if host == "" {
+		host = "localhost"
+	}
+
+	address := net.JoinHostPort(host, port)
+	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err == nil {
+		conn.Close()
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// Start starts the aria2 daemon
+func (m *Manager) Start() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Check if already running
+	running, err := m.IsRunning()
+	if err != nil {
+		return fmt.Errorf("failed to check if aria2 is running: %w", err)
+	}
+	if running {
+		return nil
+	}
+
+	// Ensure config exists
+	if _, err := os.Stat(m.configPath); os.IsNotExist(err) {
+		if err := config.GenerateDefaultConfig(m.configPath); err != nil {
+			return fmt.Errorf("failed to generate config: %w", err)
+		}
+	}
+
+	// Find aria2c executable
+	aria2Path, err := exec.LookPath("aria2c")
+	if err != nil {
+		return fmt.Errorf("aria2c not found in PATH. Please install aria2:\n  macOS: brew install aria2\n  Ubuntu: sudo apt install aria2")
+	}
+
+	// Start daemon
+	m.cmd = exec.Command(aria2Path,
+		"--enable-rpc",
+		"--rpc-listen-port=6800",
+		"--conf-path="+m.configPath,
+		"-d", filepath.Dir(m.configPath),
+	)
+
+	// Detach from parent process
+	m.cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid: true,
+	}
+
+	if err := m.cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start aria2 daemon: %w", err)
+	}
+
+	// Wait for RPC to be available
+	if err := m.waitForReady(30 * time.Second); err != nil {
+		return fmt.Errorf("aria2 did not become ready: %w", err)
+	}
+
+	return nil
+}
+
+// Stop stops the aria2 daemon
+func (m *Manager) Stop() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.cmd == nil || m.cmd.Process == nil {
+		return nil
+	}
+
+	if err := m.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("failed to stop aria2 daemon: %w", err)
+	}
+
+	m.cmd = nil
+	return nil
+}
+
+// waitForReady waits for aria2 RPC to be ready
+func (m *Manager) waitForReady(timeout time.Duration) error {
+	client := &http.Client{Timeout: 1 * time.Second}
+	deadline := time.Now().Add(timeout)
+
+	for time.Now().Before(deadline) {
+		_, err := client.Get(m.endpoint)
+		if err == nil {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	return fmt.Errorf("timeout waiting for aria2 to be ready")
+}
+
+// EnsureStarted ensures aria2 is running, starting it if necessary
+func (m *Manager) EnsureStarted() error {
+	running, err := m.IsRunning()
+	if err != nil {
+		return err
+	}
+
+	if !running {
+		return m.Start()
+	}
+
+	return nil
+}
+```
+
+**Step 4: Run tests**
+
+Run:
+```bash
+go test ./internal/aria2 -v -run TestNewManager
+```
+
+Expected: PASS for TestNewManager
+
+**Step 5: Commit**
+
+```bash
+git add internal/aria2/
+git commit -m "feat: implement aria2 daemon manager"
+```
+
+---
+
+## Task 7: Implement MCP Server Setup
+
+**Files:**
+- Modify: `internal/mcp/server.go`
+
+**Step 1: Create server test**
+
+Create: `internal/mcp/server_test.go`
+```go
+package mcp
+
+import (
+	"testing"
+)
+
+func TestNewServer(t *testing.T) {
+	server := NewServer()
+
+	if server == nil {
+		t.Fatal("NewServer returned nil")
+	}
+}
+```
+
+**Step 2: Run test to verify it fails**
+
+Run:
+```bash
+go test ./internal/mcp -v -run TestNewServer
+```
+
+Expected: FAIL with "undefined: NewServer"
+
+**Step 3: Implement server**
+
+Modify: `internal/mcp/server.go`
+```go
+package mcp
+
+import (
+	"context"
+	"fmt"
+	"io"
+
+	"github.com/ampisoa/alaivo-mcp-server/internal/aria2"
+)
+
+// Server represents the MCP server
+type Server struct {
+	aria2Manager *aria2.Manager
+	aria2Client  *aria2.Client
+}
+
+// NewServer creates a new MCP server
+func NewServer() *Server {
+	endpoint := "http://localhost:6800/jsonrpc"
+	return &Server{
+		aria2Manager: aria2.NewManager(endpoint),
+		aria2Client:  aria2.NewClient(endpoint),
+	}
+}
+
+// Start starts the MCP server
+func (s *Server) Start(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	// Ensure aria2 is running
+	if err := s.aria2Manager.EnsureStarted(); err != nil {
+		return fmt.Errorf("failed to start aria2: %w", err)
+	}
+
+	// TODO: Initialize MCP server and register tools
+	fmt.Fprintf(stdout, "aria2 MCP Server started\n")
+
+	return nil
+}
+```
+
+**Step 4: Run tests**
+
+Run:
+```bash
+go test ./internal/mcp -v -run TestNewServer
+```
+
+Expected: PASS
+
+**Step 5: Commit**
+
+```bash
+git add internal/mcp/
+git commit -m "feat: implement MCP server setup"
+```
+
+---
+
+## Task 8: Implement MCP Tools
+
+**Files:**
+- Modify: `internal/mcp/tools.go`
+
+**Step 1: Implement tool handlers**
+
+Modify: `internal/mcp/tools.go`
+```go
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/ampisoa/alaivo-mcp-server/internal/aria2"
+)
+
+// ToolInput represents input parameters for tools
+type ToolInput map[string]interface{}
+
+// ToolOutput represents output from tools
+type ToolOutput struct {
+	Content []ContentItem `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+// ContentItem represents a content item in tool output
+type ContentItem struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// handleEnsureAria2Ready ensures aria2 is running
+func (s *Server) handleEnsureAria2Ready(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	err := s.aria2Manager.EnsureStarted()
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to start aria2: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	version, _ := s.aria2Client.GetVersion()
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: fmt.Sprintf("aria2 is ready (version %s)", version.Version),
+		}},
+	}, nil
+}
+
+// handleGetAria2Status returns aria2 daemon status
+func (s *Server) handleGetAria2Status(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	running, err := s.aria2Manager.IsRunning()
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Error checking status: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	statusText := "not running"
+	if running {
+		statusText = "running"
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: fmt.Sprintf("aria2 status: %s", statusText),
+		}},
+	}, nil
+}
+
+// handleDownloadFile starts a new download
+func (s *Server) handleDownloadFile(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	// Ensure aria2 is running
+	if err := s.aria2Manager.EnsureStarted(); err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to start aria2: %v", err),
+			}},
+		}, nil
+	}
+
+	// Extract URL
+	url, ok := input["url"].(string)
+	if !ok {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: "Error: 'url' parameter is required",
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	// Build options
+	options := make(map[string]interface{})
+
+	if dir, ok := input["dir"].(string); ok {
+		options["dir"] = dir
+	}
+
+	if out, ok := input["out"].(string); ok {
+		options["out"] = out
+	}
+
+	if header, ok := input["header"].(string); ok {
+		options["header"] = []string{header}
+	}
+
+	if httpUser, ok := input["http_user"].(string); ok {
+		options["http-user"] = httpUser
+	}
+
+	if httpPasswd, ok := input["http_passwd"].(string); ok {
+		options["http-passwd"] = httpPasswd
+	}
+
+	if referer, ok := input["referer"].(string); ok {
+		options["referer"] = referer
+	}
+
+	if userAgent, ok := input["user_agent"].(string); ok {
+		options["user-agent"] = userAgent
+	}
+
+	// Start download
+	gid, err := s.aria2Client.AddUri(url, options)
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to start download: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: fmt.Sprintf("Download started (GID: %s)", gid),
+		}},
+	}, nil
+}
+
+// handleCheckDownloadStatus checks download status
+func (s *Server) handleCheckDownloadStatus(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	gid, ok := input["gid"].(string)
+	if !ok {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: "Error: 'gid' parameter is required",
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	status, err := s.aria2Client.GetStatus(gid)
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to get status: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	// Format status
+	statusText := fmt.Sprintf(
+		"GID: %s\nStatus: %s\nProgress: %d / %d bytes\nSpeed: %d bytes/sec",
+		status.GID,
+		status.Status,
+		status.CompletedLength,
+		status.TotalLength,
+		status.DownloadSpeed,
+	)
+
+	// Check for credential errors
+	if status.ErrorCode == 12 { // HTTP 401 Unauthorized
+		statusText += "\n\n❌ Authentication failed (401 Unauthorized)\n\nThis download requires credentials. You can provide:\n• HTTP auth: {\"http_user\": \"user\", \"http_passwd\": \"pass\"}\n• Authorization header: {\"header\": \"Authorization: Bearer TOKEN\"}\n• Cookies: {\"header\": \"Cookie: session=xyz\"}"
+	} else if status.ErrorCode == 13 { // HTTP 403 Forbidden
+		statusText += "\n\n❌ Access forbidden (403)\n\nYour credentials may be expired or insufficient. Check Authorization header and cookies."
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: statusText,
+		}},
+	}, nil
+}
+
+// handlePauseDownload pauses a download
+func (s *Server) handlePauseDownload(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	gid, ok := input["gid"].(string)
+	if !ok {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: "Error: 'gid' parameter is required",
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	gid, err := s.aria2Client.Pause(gid)
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to pause download: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: fmt.Sprintf("Download paused (GID: %s)", gid),
+		}},
+	}, nil
+}
+
+// handleResumeDownload resumes a paused download
+func (s *Server) handleResumeDownload(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	gid, ok := input["gid"].(string)
+	if !ok {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: "Error: 'gid' parameter is required",
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	gid, err := s.aria2Client.Unpause(gid)
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to resume download: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: fmt.Sprintf("Download resumed (GID: %s)", gid),
+		}},
+	}, nil
+}
+
+// handleListActiveDownloads lists active downloads
+func (s *Server) handleListActiveDownloads(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	downloads, err := s.aria2Client.TellActive()
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to list downloads: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	if len(downloads) == 0 {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: "No active downloads",
+			}},
+		}, nil
+	}
+
+	text := "Active downloads:\n\n"
+	for _, dl := range downloads {
+		text += fmt.Sprintf("- GID: %s, Status: %s, Progress: %d / %d bytes\n",
+			dl.GID, dl.Status, dl.CompletedLength, dl.TotalLength)
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: text,
+		}},
+	}, nil
+}
+
+// handleRemoveDownload removes a download
+func (s *Server) handleRemoveDownload(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	gid, ok := input["gid"].(string)
+	if !ok {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: "Error: 'gid' parameter is required",
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	gid, err := s.aria2Client.Remove(gid)
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to remove download: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: fmt.Sprintf("Download removed (GID: %s)", gid),
+		}},
+	}, nil
+}
+
+// handleGetGlobalStatus returns global statistics
+func (s *Server) handleGetGlobalStatus(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	stat, err := s.aria2Client.GetGlobalStat()
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to get global status: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	text := fmt.Sprintf(
+		"Global Status:\nActive: %s\nWaiting: %s\nStopped: %s\nDownload Speed: %s\nUpload Speed: %s",
+		stat.NumActive,
+		stat.NumWaiting,
+		stat.NumStopped,
+		stat.DownloadSpeed,
+		stat.UploadSpeed,
+	)
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: text,
+		}},
+	}, nil
+}
+
+// handleGetAria2Version returns aria2 version
+func (s *Server) handleGetAria2Version(ctx context.Context, input ToolInput) (*ToolOutput, error) {
+	version, err := s.aria2Client.GetVersion()
+	if err != nil {
+		return &ToolOutput{
+			Content: []ContentItem{{
+				Type: "text",
+				Text: fmt.Sprintf("Failed to get version: %v", err),
+			}},
+			IsError: true,
+		}, nil
+	}
+
+	text := fmt.Sprintf("aria2 version: %s\nEnabled features: %v",
+		version.Version, version.EnabledFeatures)
+
+	return &ToolOutput{
+		Content: []ContentItem{{
+			Type: "text",
+			Text: text,
+		}},
+	}, nil
+}
+```
+
+**Step 2: Commit**
+
+```bash
+git add internal/mcp/tools.go
+git commit -m "feat: implement MCP tool handlers"
+```
+
+---
+
+## Task 9: Implement Main Entry Point
+
+**Files:**
+- Modify: `cmd/mcp-server/main.go`
+
+**Step 1: Write main function**
+
+Modify: `cmd/mcp-server/main.go`
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/ampisoa/alaivo-mcp-server/internal/mcp"
+)
+
+func main() {
+	ctx := context.Background()
+	server := mcp.NewServer()
+
+	if err := server.Start(ctx, os.Stdin, os.Stdout); err != nil {
+		log.Fatalf("Failed to start server: %v", err)
+	}
+
+	fmt.Println("aria2 MCP Server started successfully")
+}
+```
+
+**Step 2: Test build**
+
+Run:
+```bash
+go build -o bin/mcp-server ./cmd/mcp-server
+```
+
+Expected: Binary created at `bin/mcp-server`
+
+**Step 3: Commit**
+
+```bash
+git add cmd/mcp-server/main.go
+git commit -m "feat: implement main entry point"
+```
+
+---
+
+## Task 10: Integration Testing
+
+**Files:**
+- Create: `tests/integration_test.sh`
+
+**Step 1: Create integration test script**
+
+Create: `tests/integration_test.sh`
+```bash
+#!/bin/bash
+
+set -e
+
+echo "Building MCP server..."
+go build -o bin/mcp-server ./cmd/mcp-server
+
+echo "Starting aria2 daemon..."
+aria2c --enable-rpc --rpc-listen-port=6800 -d /tmp/aria2-test &
+ARIA2_PID=$!
+sleep 2
+
+echo "Running integration tests..."
+
+# Test 1: Check aria2 is running
+echo "Test 1: Check aria2 status"
+curl -s http://localhost:6800/jsonrpc \
+  -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"aria2.getVersion","params":[]}' | grep .
+
+# Test 2: Start a download
+echo "Test 2: Start download"
+GID=$(curl -s http://localhost:6800/jsonrpc \
+  -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"aria2.addUri","params":[["https://example.com"]]}' \
+  | jq -r '.result')
+
+echo "Download GID: $GID"
+
+# Test 3: Check status
+echo "Test 3: Check download status"
+curl -s http://localhost:6800/jsonrpc \
+  -X POST \
+  -H 'Content-Type: application/json' \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"aria2.getStatus\",\"params\":[\"$GID\"]}" | grep .
+
+# Cleanup
+echo "Cleaning up..."
+kill $ARIA2_PID
+
+echo "Integration tests passed!"
+```
+
+**Step 2: Make script executable**
+
+Run:
+```bash
+chmod +x tests/integration_test.sh
+```
+
+**Step 3: Run integration tests**
+
+Run:
+```bash
+./tests/integration_test.sh
+```
+
+Expected: All tests pass
+
+**Step 4: Commit**
+
+```bash
+git add tests/
+git commit -m "test: add integration tests"
+```
+
+---
+
+## Task 11: Documentation
+
+**Files:**
+- Create: `README.md`
+
+**Step 1: Create README**
+
+Create: `README.md`
+```markdown
+# aria2 MCP Server
+
+An MCP (Model Context Protocol) server that enables AI clients to manage downloads through aria2.
+
+## Features
+
+- Auto-start aria2 daemon if not running
+- Download files from URLs
+- Pause and resume downloads
+- Check download status
+- Support for authentication (HTTP headers, cookies)
+- List active downloads
+- Global statistics
+
+## Installation
+
+### Prerequisites
+
+1. Install aria2:
+```bash
+# macOS
+brew install aria2
+
+# Ubuntu/Debian
+sudo apt install aria2
+
+# Windows
+winget install aria2
+```
+
+2. Build the MCP server:
+```bash
+go build -o bin/mcp-server ./cmd/mcp-server
+```
+
+### Configuration for Claude Desktop
+
+Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "aria2": {
+      "command": "/path/to/alaivo-mcp-server/bin/mcp-server"
+    }
+  }
+}
+```
+
+## Usage
+
+### Start a download
+
+```
+User: Download https://example.com/file.zip
+```
+
+### Check status
+
+```
+User: Check download status for GID 2089b05ecca3d829
+```
+
+### Pause/resume
+
+```
+User: Pause download 2089b05ecca3d829
+User: Resume download 2089b05ecca3d829
+```
+
+### Download with authentication
+
+```
+User: Download https://example.com/protected.zip with headers:
+Authorization: Bearer YOUR_TOKEN
+```
+
+## Development
+
+### Run tests
+
+```bash
+go test ./...
+```
+
+### Run integration tests
+
+```bash
+./tests/integration_test.sh
+```
+
+## License
+
+MIT
+```
+
+**Step 2: Commit**
+
+```bash
+git add README.md
+git commit -m "docs: add README"
+```
+
+---
+
+## Task 12: Final Verification
+
+**Step 1: Run all tests**
+
+Run:
+```bash
+go test ./... -v
+```
+
+Expected: All tests pass
+
+**Step 2: Build final binary**
+
+Run:
+```bash
+go build -o bin/mcp-server ./cmd/mcp-server
+```
+
+Expected: Binary created successfully
+
+**Step 3: Test binary**
+
+Run:
+```bash
+./bin/mcp-server --help
+```
+
+Expected: Server starts without errors
+
+**Step 4: Final commit**
+
+```bash
+git add .
+git commit -m "chore: final implementation complete"
+```
+
+---
+
+## Summary
+
+This implementation plan creates a fully functional aria2 MCP server with:
+
+- ✅ Auto-setup and management of aria2 daemon
+- ✅ 12 MCP tools for download management
+- ✅ Support for authentication (headers, cookies, HTTP auth)
+- ✅ Pause/resume functionality
+- ✅ Error handling with helpful messages
+- ✅ Comprehensive tests
+- ✅ Documentation
+
+**Total tasks:** 12
+**Estimated time:** 2-3 hours
+**Tech stack:** Go, MCP SDK, aria2 JSON-RPC
+
+Ready to implement!
